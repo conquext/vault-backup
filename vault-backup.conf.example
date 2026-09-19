@@ -29,6 +29,15 @@ EXCLUDE_PATTERNS=(
 #   "*.pem"       — certificate/key files
 INCLUDE_PATTERNS=()
 
+# Extra files to include (absolute paths)
+# Individual files from outside SOURCE_DIR to add to the backup.
+# Each file appears in the archive by its basename.
+# Examples:
+#   "$HOME/.ssh/config"   — SSH config
+#   "$HOME/.gitconfig"    — Git config
+#   "/etc/hosts"          — hosts file
+EXTRA_FILES=()
+
 # Passphrase for encryption.
 # Leave empty to be prompted interactively (recommended).
 # Set a value here only for automated/cron usage.

@@ -59,16 +59,34 @@ Edit `vault-backup.conf`:
 
 | Variable | Required | Default | Description |
 |---|---|---|---|
-| `SOURCE_DIR` | Yes | — | Absolute path to the directory to back up |
+| `SOURCE_DIR` | Yes* | — | Absolute path to the directory to back up |
+| `SOURCE_DIRS` | Yes* | — | Array of directories to back up (overrides `SOURCE_DIR`) |
 | `OUTPUT_DIR` | No | `~/Downloads` | Where to save the encrypted file |
 | `INCLUDE_PATTERNS` | No | `()` | Array of `find -name` patterns. Only matching files are backed up |
 | `EXCLUDE_PATTERNS` | No | `()` | Array of tar `--exclude` patterns |
+| `EXTRA_FILES` | No | `()` | Array of absolute file paths to include alongside source dirs |
 | `PASSPHRASE` | No | — | Leave empty to be prompted interactively |
 | `UPLOAD_REMOTE` | No | `""` | rclone remote + path (e.g., `s3:bucket/backups`) |
 | `RETENTION_COUNT` | No | `0` | Local backups to keep. 0 = keep all |
 | `NOTIFY_URL` | No | `""` | Webhook URL for POST notifications |
 | `NOTIFY_ON` | No | `"always"` | When to notify: `always`, `success`, `failure` |
 | `PROFILES_DIR` | No | `""` | Directory of `.conf` files for `--all` |
+
+*One of `SOURCE_DIR` or `SOURCE_DIRS` is required. `SOURCE_DIRS` takes precedence if both are set.
+
+### Multiple Source Directories
+
+Back up multiple directories into a single encrypted archive:
+
+```bash
+SOURCE_DIRS=(
+    "$HOME/projects/app1"
+    "$HOME/projects/app2"
+    "$HOME/.config/important"
+)
+```
+
+Works with both default (full directory) and include-mode backups.
 
 ### Exclude Patterns
 
@@ -94,7 +112,21 @@ INCLUDE_PATTERNS=(
 )
 ```
 
-When `INCLUDE_PATTERNS` is set, only matching files within `SOURCE_DIR` are backed up. `EXCLUDE_PATTERNS` are applied on top to further filter. When empty (default), the entire directory is backed up.
+When `INCLUDE_PATTERNS` is set, only matching files within `SOURCE_DIR` (or all `SOURCE_DIRS`) are backed up. `EXCLUDE_PATTERNS` are applied on top to further filter. When empty (default), the entire directory is backed up.
+
+### Extra Files
+
+Include specific files from outside your source directories:
+
+```bash
+EXTRA_FILES=(
+    "$HOME/.ssh/config"
+    "$HOME/.gitconfig"
+    "/etc/hosts"
+)
+```
+
+Each file is added to the archive by its basename. Useful for grabbing individual config files without including their parent directories wholesale. Paths are validated at startup — missing files cause an immediate error.
 
 ## Collect
 

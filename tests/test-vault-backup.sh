@@ -1218,5 +1218,235 @@ test_include_plus_exclude
 setup
 test_dry_run_with_include
 
+# ── Task 11: Include-mode multi-dir + EXTRA_FILES Tests ──────
+
+test_include_mode_source_dirs() {
+  echo "TEST: include-mode backs up from multiple SOURCE_DIRS"
+  mkdir -p "$TEST_TMP/src1/sub" "$TEST_TMP/src2"
+  echo "from dir1" > "$TEST_TMP/src1/a.txt"
+  echo "nested" > "$TEST_TMP/src1/sub/b.txt"
+  echo "from dir2" > "$TEST_TMP/src2/c.txt"
+  echo "skip png" > "$TEST_TMP/src2/d.png"
+
+  cat > "$TEST_TMP/vault-backup.conf" <<CONF
+SOURCE_DIRS=("$TEST_TMP/src1" "$TEST_TMP/src2")
+OUTPUT_DIR="$TEST_TMP/output"
+INCLUDE_PATTERNS=("*.txt")
+PASSPHRASE="multidirinc"
+CONF
+  chmod 600 "$TEST_TMP/vault-backup.conf"
+
+  "$VAULT_BACKUP" "$TEST_TMP/vault-backup.conf" >/dev/null 2>&1 || {
+    fail "include-mode multi-dir backup failed"
+    return
+  }
+
+  local enc_file
+  enc_file=$(ls "$TEST_TMP/output/"*.enc 2>/dev/null | head -1)
+
+  openssl enc -d -aes-256-cbc -salt -pbkdf2 -iter 600000 -md sha256 \
+    -pass pass:multidirinc \
+    -in "$enc_file" \
+    -out "$TEST_TMP/restore/backup.tar.gz" 2>/dev/null
+
+  tar xzf "$TEST_TMP/restore/backup.tar.gz" -C "$TEST_TMP/restore"
+
+  local ok=true
+  [[ -f "$TEST_TMP/restore/a.txt" ]] || { fail "include multi-dir: a.txt missing (from src1)"; ok=false; }
+  [[ -f "$TEST_TMP/restore/sub/b.txt" ]] || { fail "include multi-dir: sub/b.txt missing (from src1)"; ok=false; }
+  [[ -f "$TEST_TMP/restore/c.txt" ]] || { fail "include multi-dir: c.txt missing (from src2)"; ok=false; }
+  [[ ! -f "$TEST_TMP/restore/d.png" ]] || { fail "include multi-dir: d.png should be excluded"; ok=false; }
+
+  if $ok; then
+    pass "include-mode: files from all SOURCE_DIRS in archive"
+  fi
+}
+
+test_extra_files_basic() {
+  echo "TEST: EXTRA_FILES includes files outside SOURCE_DIR"
+  echo "source data" > "$TEST_TMP/source/main.txt"
+  mkdir -p "$TEST_TMP/extra"
+  echo "extra content" > "$TEST_TMP/extra/special.conf"
+
+  cat > "$TEST_TMP/vault-backup.conf" <<CONF
+SOURCE_DIR="$TEST_TMP/source"
+OUTPUT_DIR="$TEST_TMP/output"
+EXTRA_FILES=("$TEST_TMP/extra/special.conf")
+PASSPHRASE="extratest"
+CONF
+  chmod 600 "$TEST_TMP/vault-backup.conf"
+
+  "$VAULT_BACKUP" "$TEST_TMP/vault-backup.conf" >/dev/null 2>&1 || {
+    fail "backup with EXTRA_FILES failed"
+    return
+  }
+
+  local enc_file
+  enc_file=$(ls "$TEST_TMP/output/"*.enc 2>/dev/null | head -1)
+
+  openssl enc -d -aes-256-cbc -salt -pbkdf2 -iter 600000 -md sha256 \
+    -pass pass:extratest \
+    -in "$enc_file" \
+    -out "$TEST_TMP/restore/backup.tar.gz" 2>/dev/null
+
+  tar xzf "$TEST_TMP/restore/backup.tar.gz" -C "$TEST_TMP/restore"
+
+  local ok=true
+  [[ -f "$TEST_TMP/restore/main.txt" ]] || { fail "extra: main.txt missing"; ok=false; }
+  [[ -f "$TEST_TMP/restore/special.conf" ]] || { fail "extra: special.conf missing from archive"; ok=false; }
+
+  if $ok; then
+    pass "EXTRA_FILES: extra file included in archive"
+  fi
+}
+
+test_extra_files_with_source_dirs() {
+  echo "TEST: EXTRA_FILES works with SOURCE_DIRS array"
+  mkdir -p "$TEST_TMP/src1" "$TEST_TMP/src2" "$TEST_TMP/extra"
+  echo "dir1" > "$TEST_TMP/src1/a.txt"
+  echo "dir2" > "$TEST_TMP/src2/b.txt"
+  echo "bonus" > "$TEST_TMP/extra/bonus.key"
+
+  cat > "$TEST_TMP/vault-backup.conf" <<CONF
+SOURCE_DIRS=("$TEST_TMP/src1" "$TEST_TMP/src2")
+OUTPUT_DIR="$TEST_TMP/output"
+EXTRA_FILES=("$TEST_TMP/extra/bonus.key")
+PASSPHRASE="bothtest"
+CONF
+  chmod 600 "$TEST_TMP/vault-backup.conf"
+
+  "$VAULT_BACKUP" "$TEST_TMP/vault-backup.conf" >/dev/null 2>&1 || {
+    fail "backup with SOURCE_DIRS + EXTRA_FILES failed"
+    return
+  }
+
+  local enc_file
+  enc_file=$(ls "$TEST_TMP/output/"*.enc 2>/dev/null | head -1)
+
+  openssl enc -d -aes-256-cbc -salt -pbkdf2 -iter 600000 -md sha256 \
+    -pass pass:bothtest \
+    -in "$enc_file" \
+    -out "$TEST_TMP/restore/backup.tar.gz" 2>/dev/null
+
+  tar xzf "$TEST_TMP/restore/backup.tar.gz" -C "$TEST_TMP/restore"
+
+  local ok=true
+  [[ -f "$TEST_TMP/restore/a.txt" ]] || { fail "dirs+extra: a.txt missing"; ok=false; }
+  [[ -f "$TEST_TMP/restore/b.txt" ]] || { fail "dirs+extra: b.txt missing"; ok=false; }
+  [[ -f "$TEST_TMP/restore/bonus.key" ]] || { fail "dirs+extra: bonus.key missing"; ok=false; }
+
+  if $ok; then
+    pass "SOURCE_DIRS + EXTRA_FILES: all files present"
+  fi
+}
+
+test_extra_files_validation() {
+  echo "TEST: EXTRA_FILES validation rejects nonexistent file"
+  echo "data" > "$TEST_TMP/source/file.txt"
+
+  cat > "$TEST_TMP/vault-backup.conf" <<CONF
+SOURCE_DIR="$TEST_TMP/source"
+OUTPUT_DIR="$TEST_TMP/output"
+EXTRA_FILES=("/nonexistent/path/ghost.txt")
+PASSPHRASE="valtest"
+CONF
+  chmod 600 "$TEST_TMP/vault-backup.conf"
+
+  local output
+  if output=$("$VAULT_BACKUP" "$TEST_TMP/vault-backup.conf" 2>&1); then
+    fail "should have exited non-zero for missing extra file"
+  else
+    if echo "$output" | grep -q "Extra file does not exist"; then
+      pass "EXTRA_FILES validation: nonexistent file rejected"
+    else
+      fail "wrong error message" "$output"
+    fi
+  fi
+}
+
+test_dry_run_with_extra_files() {
+  echo "TEST: dry run shows EXTRA_FILES info"
+  echo "data" > "$TEST_TMP/source/file.txt"
+  mkdir -p "$TEST_TMP/extra"
+  echo "extra" > "$TEST_TMP/extra/bonus.txt"
+
+  cat > "$TEST_TMP/vault-backup.conf" <<CONF
+SOURCE_DIR="$TEST_TMP/source"
+OUTPUT_DIR="$TEST_TMP/output"
+EXTRA_FILES=("$TEST_TMP/extra/bonus.txt")
+PASSPHRASE="dryextra"
+CONF
+  chmod 600 "$TEST_TMP/vault-backup.conf"
+
+  local output
+  output=$("$VAULT_BACKUP" --dry-run --config "$TEST_TMP/vault-backup.conf" 2>&1) || {
+    fail "dry run with extra files failed" "$output"
+    return
+  }
+
+  local ok=true
+  echo "$output" | grep -q "Extra:" || { fail "missing Extra label in dry run"; ok=false; }
+  echo "$output" | grep -q "Files:.*2" || { fail "wrong file count (expected 2: 1 source + 1 extra)"; ok=false; }
+
+  if $ok; then
+    pass "dry run with EXTRA_FILES: shows extra info and correct count"
+  fi
+}
+
+test_extra_files_include_mode() {
+  echo "TEST: EXTRA_FILES works with INCLUDE_PATTERNS"
+  echo "keep" > "$TEST_TMP/source/notes.txt"
+  echo "skip" > "$TEST_TMP/source/photo.png"
+  mkdir -p "$TEST_TMP/extra"
+  echo "extra config" > "$TEST_TMP/extra/app.conf"
+
+  cat > "$TEST_TMP/vault-backup.conf" <<CONF
+SOURCE_DIR="$TEST_TMP/source"
+OUTPUT_DIR="$TEST_TMP/output"
+INCLUDE_PATTERNS=("*.txt")
+EXTRA_FILES=("$TEST_TMP/extra/app.conf")
+PASSPHRASE="incextra"
+CONF
+  chmod 600 "$TEST_TMP/vault-backup.conf"
+
+  "$VAULT_BACKUP" "$TEST_TMP/vault-backup.conf" >/dev/null 2>&1 || {
+    fail "backup with include + extra failed"
+    return
+  }
+
+  local enc_file
+  enc_file=$(ls "$TEST_TMP/output/"*.enc 2>/dev/null | head -1)
+
+  openssl enc -d -aes-256-cbc -salt -pbkdf2 -iter 600000 -md sha256 \
+    -pass pass:incextra \
+    -in "$enc_file" \
+    -out "$TEST_TMP/restore/backup.tar.gz" 2>/dev/null
+
+  tar xzf "$TEST_TMP/restore/backup.tar.gz" -C "$TEST_TMP/restore"
+
+  local ok=true
+  [[ -f "$TEST_TMP/restore/notes.txt" ]] || { fail "inc+extra: notes.txt missing"; ok=false; }
+  [[ ! -f "$TEST_TMP/restore/photo.png" ]] || { fail "inc+extra: photo.png should be excluded"; ok=false; }
+  [[ -f "$TEST_TMP/restore/app.conf" ]] || { fail "inc+extra: app.conf missing from archive"; ok=false; }
+
+  if $ok; then
+    pass "INCLUDE_PATTERNS + EXTRA_FILES: correct files in archive"
+  fi
+}
+
+# Task 11: Include-mode multi-dir + EXTRA_FILES
+setup
+test_include_mode_source_dirs
+setup
+test_extra_files_basic
+setup
+test_extra_files_with_source_dirs
+setup
+test_extra_files_validation
+setup
+test_dry_run_with_extra_files
+setup
+test_extra_files_include_mode
+
 teardown
 summary

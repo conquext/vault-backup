@@ -36,12 +36,24 @@ load_config() {
     fi
   fi
 
+  # Reset arrays before sourcing to prevent stale state from parent scope
+  unset SOURCE_DIRS
+  unset INCLUDE_PATTERNS
+  unset EXCLUDE_PATTERNS
+  unset EXTRA_FILES
+
   # Source the config — intentionally executes bash for variable expansion
   # shellcheck source=/dev/null
   source "$config_path"
 
-  # Required
-  [[ -n "${SOURCE_DIR:-}" ]] || die "SOURCE_DIR is not set in config file: $config_path"
+  # Support SOURCE_DIRS array or single SOURCE_DIR
+  if [[ -z "${SOURCE_DIRS+x}" ]]; then
+    # No SOURCE_DIRS — require SOURCE_DIR (backward compat)
+    [[ -n "${SOURCE_DIR:-}" ]] || die "SOURCE_DIR or SOURCE_DIRS must be set in config file: $config_path"
+    SOURCE_DIRS=("$SOURCE_DIR")
+  fi
+  # Set SOURCE_DIR to first entry for backward compat in banner/display
+  SOURCE_DIR="${SOURCE_DIRS[0]}"
 
   # Defaults
   OUTPUT_DIR="${OUTPUT_DIR:-$HOME/Downloads}"
@@ -51,9 +63,14 @@ load_config() {
   if [[ -z "${INCLUDE_PATTERNS+x}" ]]; then
     INCLUDE_PATTERNS=()
   fi
+  if [[ -z "${EXTRA_FILES+x}" ]]; then
+    EXTRA_FILES=()
+  fi
   PASSPHRASE="${PASSPHRASE:-}"
 
   # v2.0 defaults
+  BACKUP_PREFIX="${BACKUP_PREFIX:-vault-backup}"
+  FOLLOW_SYMLINKS="${FOLLOW_SYMLINKS:-false}"
   UPLOAD_REMOTE="${UPLOAD_REMOTE:-}"
   RETENTION_COUNT="${RETENTION_COUNT:-0}"
   NOTIFY_URL="${NOTIFY_URL:-}"
@@ -64,8 +81,15 @@ load_config() {
 # ── Validation ──────────────────────────────────────────────────
 
 validate() {
-  [[ -d "$SOURCE_DIR" ]] || die "Source directory does not exist: $SOURCE_DIR"
+  for src_dir in "${SOURCE_DIRS[@]}"; do
+    [[ -d "$src_dir" ]] || die "Source directory does not exist: $src_dir"
+  done
   [[ -d "$OUTPUT_DIR" ]] || die "Output directory does not exist: $OUTPUT_DIR"
+
+  for ef in "${EXTRA_FILES[@]+"${EXTRA_FILES[@]}"}"; do
+    [[ -z "$ef" ]] && continue
+    [[ -f "$ef" ]] || die "Extra file does not exist: $ef"
+  done
 
   command -v openssl >/dev/null 2>&1 || die "openssl is not installed"
   command -v tar >/dev/null 2>&1 || die "tar is not installed"
@@ -122,7 +146,7 @@ trap cleanup EXIT
 run_backup() {
   local timestamp
   timestamp=$(date +"%Y-%m-%d-%H%M%S")
-  local filename="vault-backup-${timestamp}.tar.gz.enc"
+  local filename="${BACKUP_PREFIX}-${timestamp}.tar.gz.enc"
   OUTPUT_FILE="$OUTPUT_DIR/$filename"
 
   # Build exclude args
@@ -131,9 +155,24 @@ run_backup() {
     [[ -n "$pattern" ]] && exclude_args+=(--exclude="$pattern")
   done
 
+  # Follow symlinks if configured
+  local symlink_flag=()
+  if [[ "$FOLLOW_SYMLINKS" == "true" ]]; then
+    symlink_flag=(-h)
+  fi
+
+  # Build extra file args
+  local extra_args=()
+  for ef in "${EXTRA_FILES[@]+"${EXTRA_FILES[@]}"}"; do
+    [[ -n "$ef" ]] && extra_args+=(-C "$(dirname "$ef")" "$(basename "$ef")")
+  done
+
   # Compress and encrypt in a single pipeline
+  # Disable pipefail so tar permission errors (exit 1) don't abort the pipeline.
+  # The [[ -s "$OUTPUT_FILE" ]] check below catches actual failures.
+  set +o pipefail
   if [[ ${#INCLUDE_PATTERNS[@]} -gt 0 && -n "${INCLUDE_PATTERNS[0]:-}" ]]; then
-    # Include mode: find matching files, then apply excludes
+    # Include mode: find matching files from all SOURCE_DIRS, then apply excludes
     local find_expr=()
     for pat in "${INCLUDE_PATTERNS[@]}"; do
       [[ ${#find_expr[@]} -gt 0 ]] && find_expr+=("-o")
@@ -143,18 +182,44 @@ run_backup() {
     for pat in "${EXCLUDE_PATTERNS[@]+"${EXCLUDE_PATTERNS[@]}"}"; do
       [[ -n "$pat" ]] && find_excludes+=("!" "-name" "$pat")
     done
-    (cd "$SOURCE_DIR" && find . -type f \( "${find_expr[@]}" \) ${find_excludes[@]+"${find_excludes[@]}"} -print0 \
-      | tar cz --null -T -) \
+    # Build tar incrementally per directory (BSD tar doesn't support positional -C with multiple -T)
+    local tmptar
+    tmptar=$(mktemp)
+    rm -f "$tmptar"
+    local tar_op="cf"
+    for src_dir in "${SOURCE_DIRS[@]}"; do
+      local tmpfile
+      tmpfile=$(mktemp)
+      (cd "$src_dir" && find . -type f \( "${find_expr[@]}" \) ${find_excludes[@]+"${find_excludes[@]}"} -print0) > "$tmpfile"
+      if [[ -s "$tmpfile" ]]; then
+        tar "$tar_op" "$tmptar" ${symlink_flag[@]+"${symlink_flag[@]}"} --null -C "$src_dir" -T "$tmpfile"
+        tar_op="rf"
+      fi
+      rm -f "$tmpfile"
+    done
+    for ef in "${EXTRA_FILES[@]+"${EXTRA_FILES[@]}"}"; do
+      if [[ -n "$ef" ]]; then
+        tar "$tar_op" "$tmptar" ${symlink_flag[@]+"${symlink_flag[@]}"} -C "$(dirname "$ef")" "$(basename "$ef")"
+        tar_op="rf"
+      fi
+    done
+    gzip -c "$tmptar" \
       | openssl enc -aes-256-cbc -salt -pbkdf2 -iter 600000 -md sha256 \
           -pass fd:3 3<<<"$PASSPHRASE" \
           -out "$OUTPUT_FILE"
+    rm -f "$tmptar"
   else
-    # Full directory backup (default)
-    tar cz ${exclude_args[@]+"${exclude_args[@]}"} -C "$SOURCE_DIR" . \
+    # Full directory backup (default) — supports multiple SOURCE_DIRS
+    local source_args=()
+    for src_dir in "${SOURCE_DIRS[@]}"; do
+      source_args+=(-C "$src_dir" .)
+    done
+    tar cz ${symlink_flag[@]+"${symlink_flag[@]}"} ${exclude_args[@]+"${exclude_args[@]}"} "${source_args[@]}" ${extra_args[@]+"${extra_args[@]}"} 2>/dev/null \
       | openssl enc -aes-256-cbc -salt -pbkdf2 -iter 600000 -md sha256 \
           -pass fd:3 3<<<"$PASSPHRASE" \
           -out "$OUTPUT_FILE"
   fi
+  set -o pipefail
 
   [[ -s "$OUTPUT_FILE" ]] || die "Backup produced an empty file"
 
@@ -275,28 +340,56 @@ upload_backup() {
 rotate_backups() {
   [[ "$RETENTION_COUNT" -gt 0 ]] || return 0
 
+  # ── Local rotation ──
   local files=()
   while IFS= read -r f; do
     files+=("$f")
-  done < <(ls -1 "$OUTPUT_DIR"/vault-backup-*.tar.gz.enc 2>/dev/null | sort)
+  done < <(ls -1 "$OUTPUT_DIR"/${BACKUP_PREFIX}-*.tar.gz.enc 2>/dev/null | sort)
 
   local count=${#files[@]}
-  if (( count <= RETENTION_COUNT )); then
-    return 0
+  local local_deleted=0
+  if (( count > RETENTION_COUNT )); then
+    local to_delete=$(( count - RETENTION_COUNT ))
+    local i=0
+    for file in "${files[@]}"; do
+      if (( i >= to_delete )); then
+        break
+      fi
+      rm -f "$file"
+      rm -f "${file}.sha256"
+      i=$((i + 1))
+      local_deleted=$((local_deleted + 1))
+    done
   fi
 
-  local to_delete=$(( count - RETENTION_COUNT ))
-  local i=0
-  for file in "${files[@]}"; do
-    if (( i >= to_delete )); then
-      break
-    fi
-    rm -f "$file"
-    rm -f "${file}.sha256"
-    i=$((i + 1))
-  done
+  # ── Remote rotation ──
+  local remote_deleted=0
+  if [[ -n "${UPLOAD_REMOTE:-}" ]] && command -v rclone >/dev/null 2>&1; then
+    local remote_files=()
+    while IFS= read -r f; do
+      [[ -n "$f" ]] && remote_files+=("$f")
+    done < <(rclone lsf "$UPLOAD_REMOTE/" 2>/dev/null | grep "^${BACKUP_PREFIX}-.*\.tar\.gz\.enc$" | sort)
 
-  echo "Rotation:  kept $RETENTION_COUNT, removed $to_delete old backup(s)"
+    local remote_count=${#remote_files[@]}
+    if (( remote_count > RETENTION_COUNT )); then
+      local remote_to_delete=$(( remote_count - RETENTION_COUNT ))
+      local j=0
+      for rfile in "${remote_files[@]}"; do
+        if (( j >= remote_to_delete )); then
+          break
+        fi
+        rclone deletefile "$UPLOAD_REMOTE/$rfile" 2>/dev/null || true
+        rclone deletefile "$UPLOAD_REMOTE/${rfile}.sha256" 2>/dev/null || true
+        j=$((j + 1))
+        remote_deleted=$((remote_deleted + 1))
+      done
+    fi
+  fi
+
+  local total_deleted=$((local_deleted + remote_deleted))
+  if (( total_deleted > 0 )); then
+    echo "Rotation:  kept $RETENTION_COUNT, removed $local_deleted local + $remote_deleted remote old backup(s)"
+  fi
 }
 
 # ── Notifications ───────────────────────────────────────────────
@@ -371,7 +464,8 @@ show_dry_run() {
   echo "[DRY RUN] No backup will be created."
   echo ""
 
-  local file_count
+  local file_count=0
+  local size_bytes=0
   if [[ ${#INCLUDE_PATTERNS[@]} -gt 0 && -n "${INCLUDE_PATTERNS[0]:-}" ]]; then
     # Build find expression for include patterns
     local dry_find_expr=()
@@ -383,22 +477,68 @@ show_dry_run() {
     for pat in "${EXCLUDE_PATTERNS[@]+"${EXCLUDE_PATTERNS[@]}"}"; do
       [[ -n "$pat" ]] && dry_find_excludes+=("!" "-name" "$pat")
     done
-    file_count=$(find "$SOURCE_DIR" -type f \( "${dry_find_expr[@]}" \) ${dry_find_excludes[@]+"${dry_find_excludes[@]}"} 2>/dev/null | wc -l | tr -d ' ')
+    for src_dir in "${SOURCE_DIRS[@]}"; do
+      local dir_count
+      dir_count=$(find "$src_dir" -type f \( "${dry_find_expr[@]}" \) ${dry_find_excludes[@]+"${dry_find_excludes[@]}"} 2>/dev/null | wc -l | tr -d ' ')
+      file_count=$((file_count + dir_count))
+      local dir_bytes
+      dir_bytes=$(find "$src_dir" -type f \( "${dry_find_expr[@]}" \) ${dry_find_excludes[@]+"${dry_find_excludes[@]}"} -print0 2>/dev/null | xargs -0 stat -f '%z' 2>/dev/null | awk '{s+=$1} END {printf "%d", s}')
+      size_bytes=$((size_bytes + dir_bytes))
+    done
     echo "Include:   $(IFS=,; echo "${INCLUDE_PATTERNS[*]}" | sed 's/,/, /g')"
   else
-    file_count=$(find "$SOURCE_DIR" -type f 2>/dev/null | wc -l | tr -d ' ')
+    # Build find excludes to match tar --exclude patterns
+    local dry_prune_args=()
+    for pat in "${EXCLUDE_PATTERNS[@]+"${EXCLUDE_PATTERNS[@]}"}"; do
+      if [[ -n "$pat" ]]; then
+        dry_prune_args+=(-name "$pat" -prune -o)
+      fi
+    done
+    for src_dir in "${SOURCE_DIRS[@]}"; do
+      local dir_count
+      dir_count=$(find "$src_dir" ${dry_prune_args[@]+"${dry_prune_args[@]}"} -type f -print 2>/dev/null | wc -l | tr -d ' ')
+      file_count=$((file_count + dir_count))
+      local dir_bytes
+      dir_bytes=$(find "$src_dir" ${dry_prune_args[@]+"${dry_prune_args[@]}"} -type f -print0 2>/dev/null | xargs -0 stat -f '%z' 2>/dev/null | awk '{s+=$1} END {printf "%d", s}')
+      size_bytes=$((size_bytes + dir_bytes))
+    done
   fi
 
+  # Add EXTRA_FILES
+  for ef in "${EXTRA_FILES[@]+"${EXTRA_FILES[@]}"}"; do
+    if [[ -n "$ef" && -f "$ef" ]]; then
+      file_count=$((file_count + 1))
+      local ef_size
+      ef_size=$(stat -f '%z' "$ef" 2>/dev/null || echo 0)
+      size_bytes=$((size_bytes + ef_size))
+    fi
+  done
+
   local estimated_size
-  estimated_size=$(du -sh "$SOURCE_DIR" 2>/dev/null | awk '{print $1}')
+  if (( size_bytes >= 1073741824 )); then
+    estimated_size="$(echo "scale=1; $size_bytes / 1073741824" | bc)G"
+  elif (( size_bytes >= 1048576 )); then
+    estimated_size="$(echo "scale=1; $size_bytes / 1048576" | bc)M"
+  elif (( size_bytes >= 1024 )); then
+    estimated_size="$(echo "scale=1; $size_bytes / 1024" | bc)K"
+  else
+    estimated_size="${size_bytes}B"
+  fi
 
   local timestamp
   timestamp=$(date +"%Y-%m-%d-%H%M%S")
-  local filename="vault-backup-${timestamp}.tar.gz.enc"
+  local filename="${BACKUP_PREFIX}-${timestamp}.tar.gz.enc"
 
   echo "Files:     $file_count"
   echo "Size:      $estimated_size (before compression)"
   echo "Filename:  $filename"
+
+  if [[ ${#EXTRA_FILES[@]} -gt 0 && -n "${EXTRA_FILES[0]:-}" ]]; then
+    echo "Extra:     ${#EXTRA_FILES[@]} file(s)"
+    for ef in "${EXTRA_FILES[@]}"; do
+      echo "           $ef"
+    done
+  fi
 
   if [[ -n "${UPLOAD_REMOTE:-}" ]]; then
     echo "Upload:    $UPLOAD_REMOTE"
@@ -581,13 +721,26 @@ run_install_cron() {
 show_banner() {
   echo "vault-backup v${VERSION}"
   echo "─────────────────────────"
-  echo "Source:    $SOURCE_DIR"
+  if [[ ${#SOURCE_DIRS[@]} -eq 1 ]]; then
+    echo "Source:    ${SOURCE_DIRS[0]}"
+  else
+    echo "Sources:   ${SOURCE_DIRS[0]}"
+    for src_dir in "${SOURCE_DIRS[@]:1}"; do
+      echo "           $src_dir"
+    done
+  fi
   echo "Output:    $OUTPUT_DIR"
   if [[ ${#INCLUDE_PATTERNS[@]} -gt 0 && -n "${INCLUDE_PATTERNS[0]:-}" ]]; then
     echo "Includes:  $(IFS=,; echo "${INCLUDE_PATTERNS[*]}" | sed 's/,/, /g')"
   fi
   if [[ ${#EXCLUDE_PATTERNS[@]} -gt 0 && -n "${EXCLUDE_PATTERNS[0]:-}" ]]; then
     echo "Excludes:  $(IFS=,; echo "${EXCLUDE_PATTERNS[*]}" | sed 's/,/, /g')"
+  fi
+  if [[ ${#EXTRA_FILES[@]} -gt 0 && -n "${EXTRA_FILES[0]:-}" ]]; then
+    echo "Extra:     ${EXTRA_FILES[0]}"
+    for ef in "${EXTRA_FILES[@]:1}"; do
+      echo "           $ef"
+    done
   fi
   echo ""
 }
