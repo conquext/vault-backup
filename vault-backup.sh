@@ -88,7 +88,7 @@ validate() {
 
   for ef in "${EXTRA_FILES[@]+"${EXTRA_FILES[@]}"}"; do
     [[ -z "$ef" ]] && continue
-    [[ -f "$ef" ]] || die "Extra file does not exist: $ef"
+    [[ -e "$ef" ]] || die "Extra file or directory does not exist: $ef"
   done
 
   command -v openssl >/dev/null 2>&1 || die "openssl is not installed"
@@ -506,12 +506,13 @@ show_dry_run() {
 
   # Add EXTRA_FILES
   for ef in "${EXTRA_FILES[@]+"${EXTRA_FILES[@]}"}"; do
-    if [[ -n "$ef" && -f "$ef" ]]; then
+    [[ -n "$ef" && -e "$ef" ]] || continue
+    while IFS= read -r -d '' f; do
       file_count=$((file_count + 1))
       local ef_size
-      ef_size=$(stat -f '%z' "$ef" 2>/dev/null || echo 0)
+      ef_size=$(stat -f '%z' "$f" 2>/dev/null || echo 0)
       size_bytes=$((size_bytes + ef_size))
-    fi
+    done < <(find "$ef" -type f -print0 2>/dev/null)
   done
 
   local estimated_size

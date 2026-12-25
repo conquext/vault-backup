@@ -64,7 +64,7 @@ Edit `vault-backup.conf`:
 | `OUTPUT_DIR` | No | `~/Downloads` | Where to save the encrypted file |
 | `INCLUDE_PATTERNS` | No | `()` | Array of `find -name` patterns. Only matching files are backed up |
 | `EXCLUDE_PATTERNS` | No | `()` | Array of tar `--exclude` patterns |
-| `EXTRA_FILES` | No | `()` | Array of absolute file paths to include alongside source dirs |
+| `EXTRA_FILES` | No | `()` | Array of absolute file or directory paths to include alongside source dirs (stored under their basename) |
 | `PASSPHRASE` | No | — | Leave empty to be prompted interactively |
 | `UPLOAD_REMOTE` | No | `""` | rclone remote + path (e.g., `s3:bucket/backups`) |
 | `RETENTION_COUNT` | No | `0` | Local backups to keep. 0 = keep all |

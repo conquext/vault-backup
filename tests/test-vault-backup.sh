@@ -1340,6 +1340,47 @@ CONF
   fi
 }
 
+test_extra_files_directory() {
+  echo "TEST: EXTRA_FILES includes a directory under its basename"
+  mkdir -p "$TEST_TMP/src" "$TEST_TMP/extra/state/steps"
+  echo "main" > "$TEST_TMP/src/main.txt"
+  echo "{}" > "$TEST_TMP/extra/state/settings.json"
+  echo "step" > "$TEST_TMP/extra/state/steps/one.json"
+
+  cat > "$TEST_TMP/vault-backup.conf" <<CONF
+SOURCE_DIR="$TEST_TMP/src"
+OUTPUT_DIR="$TEST_TMP/output"
+EXTRA_FILES=("$TEST_TMP/extra/state")
+PASSPHRASE="dirtest"
+CONF
+  chmod 600 "$TEST_TMP/vault-backup.conf"
+
+  "$VAULT_BACKUP" "$TEST_TMP/vault-backup.conf" >/dev/null 2>&1 || {
+    fail "backup with directory in EXTRA_FILES failed"
+    return
+  }
+
+  local enc_file
+  enc_file=$(ls "$TEST_TMP/output/"*.enc 2>/dev/null | head -1)
+
+  openssl enc -d -aes-256-cbc -salt -pbkdf2 -iter 600000 -md sha256 \
+    -pass pass:dirtest \
+    -in "$enc_file" \
+    -out "$TEST_TMP/restore/backup.tar.gz" 2>/dev/null
+
+  tar xzf "$TEST_TMP/restore/backup.tar.gz" -C "$TEST_TMP/restore"
+
+  local ok=true
+  [[ -f "$TEST_TMP/restore/main.txt" ]] || { fail "extra dir: main.txt missing"; ok=false; }
+  [[ -f "$TEST_TMP/restore/state/settings.json" ]] || { fail "extra dir: state/settings.json missing"; ok=false; }
+  [[ -f "$TEST_TMP/restore/state/steps/one.json" ]] || { fail "extra dir: state/steps/one.json missing"; ok=false; }
+  [[ ! -e "$TEST_TMP/restore/settings.json" ]] || { fail "extra dir: contents leaked into archive root"; ok=false; }
+
+  if $ok; then
+    pass "EXTRA_FILES directory: stored under its basename"
+  fi
+}
+
 test_extra_files_validation() {
   echo "TEST: EXTRA_FILES validation rejects nonexistent file"
   echo "data" > "$TEST_TMP/source/file.txt"
@@ -1356,7 +1397,7 @@ CONF
   if output=$("$VAULT_BACKUP" "$TEST_TMP/vault-backup.conf" 2>&1); then
     fail "should have exited non-zero for missing extra file"
   else
-    if echo "$output" | grep -q "Extra file does not exist"; then
+    if echo "$output" | grep -q "Extra file or directory does not exist"; then
       pass "EXTRA_FILES validation: nonexistent file rejected"
     else
       fail "wrong error message" "$output"
@@ -1441,6 +1482,8 @@ setup
 test_extra_files_basic
 setup
 test_extra_files_with_source_dirs
+setup
+test_extra_files_directory
 setup
 test_extra_files_validation
 setup
